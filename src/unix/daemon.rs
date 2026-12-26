@@ -719,7 +719,10 @@ pub fn run(path: &Path, test: bool) -> Result<()> {
                     _ => d.stop("error", "Network worker communication failed"),
                 }
             } else if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                d.stop("error", "Network worker exited; check SELinux and KernelSU");
+                d.stop(
+                    "error",
+                    "Network worker exited; check SELinux and root manager",
+                );
             }
         }
         d.services.retain_mut(|s| {

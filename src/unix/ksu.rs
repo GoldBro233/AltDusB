@@ -11,6 +11,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::process::CommandExt,
     },
+    path::Path,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
@@ -18,8 +19,48 @@ use std::{
 
 const GET_INFO: libc::c_ulong = 0x80104b02;
 const DISABLE_ESCAPE: libc::c_ulong = 0x4b15;
+const KSU_PRCTL_MAGIC: u32 = 0xdead_beef;
+const KSU_CMD_GET_VERSION: libc::c_ulong = 2;
+const AID_SHELL: u32 = 2000;
+const AID_NOBODY: u32 = 9999;
+
+// Linux __NR_truncate (also KernelPatch's supercall syscall number on AArch64).
+// Android libc omits SYS_truncate on aarch64, so define it from asm-generic/unistd.h.
+#[cfg(target_arch = "aarch64")]
+const NR_TRUNCATE: libc::c_long = 45;
+#[cfg(target_arch = "x86_64")]
+const NR_TRUNCATE: libc::c_long = libc::SYS_truncate;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RootManager {
+    #[serde(rename = "kernelsu")]
+    KernelSu,
+    #[serde(rename = "kernelsu_legacy")]
+    KernelSuLegacy,
+    #[serde(rename = "apatch")]
+    APatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationMode {
+    KsuNoNewPrivs,
+    SeccompBpf,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Environment {
+    pub manager: RootManager,
+    pub isolation: IsolationMode,
+    pub root_context: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernelsu: Option<Info>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apatch_version: Option<u32>,
+}
+
 #[repr(C)]
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Debug, Serialize)]
 pub struct Info {
     pub version: u32,
     pub flags: u32,
@@ -69,6 +110,79 @@ pub fn info() -> Result<Info> {
     Ok(info)
 }
 
+fn legacy_ksu_version() -> Option<u32> {
+    let mut version: u32 = 0;
+    unsafe {
+        libc::prctl(
+            KSU_PRCTL_MAGIC as libc::c_int,
+            KSU_CMD_GET_VERSION,
+            &mut version as *mut u32,
+            0,
+            0,
+        );
+    }
+    (version > 0).then_some(version)
+}
+
+fn apatch_present() -> bool {
+    Path::new("/data/adb/ap/version").exists()
+        || Path::new("/data/adb/apd").exists()
+        || Path::new("/data/adb/ap/bin/busybox").exists()
+}
+
+fn apatch_version() -> Option<u32> {
+    fs::read_to_string("/data/adb/ap/version")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+fn ksu_files_present() -> bool {
+    Path::new("/data/adb/ksud").exists() || Path::new("/data/adb/ksu/bin/busybox").exists()
+}
+
+fn current_context() -> Option<String> {
+    let raw = fs::read_to_string("/proc/thread-self/attr/current").ok()?;
+    let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+pub fn detect_manager() -> Option<RootManager> {
+    if let Ok(ksu_info) = info() {
+        return Some(if validate_info(&ksu_info).is_ok() {
+            RootManager::KernelSu
+        } else {
+            RootManager::KernelSuLegacy
+        });
+    }
+    if apatch_present() {
+        return Some(RootManager::APatch);
+    }
+    if legacy_ksu_version().is_some() || ksu_files_present() {
+        return Some(RootManager::KernelSuLegacy);
+    }
+    None
+}
+
+pub fn root_bin_dir(test: bool) -> &'static str {
+    if test {
+        return "/data/adb/ksu/bin";
+    }
+    match detect_manager() {
+        Some(RootManager::APatch) => "/data/adb/ap/bin",
+        _ => "/data/adb/ksu/bin",
+    }
+}
+
+pub fn root_rc_file(test: bool) -> Option<&'static str> {
+    if test {
+        return Some("/data/adb/ksu/.ksurc");
+    }
+    match detect_manager() {
+        Some(RootManager::APatch) => Some("/data/adb/ap/.aprc"),
+        _ => Some("/data/adb/ksu/.ksurc"),
+    }
+}
+
 pub fn prevent_escalation() -> Result<()> {
     let fd = driver()?;
     ensure!(
@@ -84,44 +198,294 @@ pub fn prevent_escalation() -> Result<()> {
     Ok(())
 }
 
-pub fn check() -> Result<Info> {
+// Kernel-enforced seccomp-bpf filter for APatch and legacy KernelSU kernels
+// lacking KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT. Blocks binary execution and
+// root-manager supercalls (KSU SYS_reboot / prctl(0xdeadbeef) and KernelPatch
+// SYS_truncate) while keeping all networking and thread operations intact.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
+pub fn install_seccomp_filter() -> Result<()> {
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+    const PR_SET_SECCOMP: libc::c_int = 22;
+    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    const DENY_EPERM: u32 = SECCOMP_RET_ERRNO | ((libc::EPERM as u32) & 0x0000_ffff);
+
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+
+    const fn stmt(code: u16, k: u32) -> SockFilter {
+        SockFilter {
+            code,
+            jt: 0,
+            jf: 0,
+            k,
+        }
+    }
+    const fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
+        SockFilter { code, jt, jf, k }
+    }
+
+    // Offsets into struct seccomp_data (little-endian):
+    //   0: nr (u32), 4: arch (u32), 16: args[0] low u32.
+    let filter: [SockFilter; 17] = [
+        stmt(BPF_LD | BPF_W | BPF_ABS, 4),                 // 0: load arch
+        jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH, 1, 0), // 1: require native arch
+        stmt(BPF_RET | BPF_K, DENY_EPERM),                 // 2: reject foreign arch
+        stmt(BPF_LD | BPF_W | BPF_ABS, 0),                 // 3: load syscall nr
+        jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SYS_execve as u32, 11, 0), // 4 -> 16
+        jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SYS_execveat as u32, 10, 0), // 5 -> 16
+        jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SYS_reboot as u32, 9, 0), // 6 -> 16
+        jump(BPF_JMP | BPF_JEQ | BPF_K, NR_TRUNCATE as u32, 8, 0), // 7 -> 16
+        jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SYS_ptrace as u32, 7, 0), // 8 -> 16
+        jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SYS_mount as u32, 6, 0), // 9 -> 16
+        jump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            libc::SYS_init_module as u32,
+            5,
+            0,
+        ), // 10 -> 16
+        jump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            libc::SYS_finit_module as u32,
+            4,
+            0,
+        ), // 11 -> 16
+        jump(BPF_JMP | BPF_JEQ | BPF_K, libc::SYS_prctl as u32, 0, 2), // 12: non-prctl -> 15
+        stmt(BPF_LD | BPF_W | BPF_ABS, 16),                // 13: load prctl option
+        jump(BPF_JMP | BPF_JEQ | BPF_K, KSU_PRCTL_MAGIC, 1, 0), // 14: legacy KSU -> 16
+        stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),          // 15: allow
+        stmt(BPF_RET | BPF_K, DENY_EPERM),                 // 16: deny with EPERM
+    ];
+
+    let prog = SockFprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr(),
+    };
+    ensure!(
+        unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0,
+        "no_new_privs failed"
+    );
+    ensure!(
+        unsafe { libc::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) } == 0,
+        "seccomp-bpf installation failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+/// Invoked in a disposable child process to verify the running kernel actively
+/// enforces seccomp-bpf blocking of execve/execveat and root supercalls.
+pub fn probe_seccomp() -> Result<()> {
+    install_seccomp_filter()?;
+    let assert_eperm = |rc: libc::c_long, label: &str| -> Result<()> {
+        let err = std::io::Error::last_os_error().raw_os_error();
+        ensure!(
+            rc == -1 && err == Some(libc::EPERM),
+            "seccomp-bpf did not block {label} (rc={rc}, errno={err:?})"
+        );
+        Ok(())
+    };
+    assert_eperm(
+        unsafe {
+            libc::syscall(
+                libc::SYS_execve,
+                std::ptr::null::<libc::c_char>(),
+                std::ptr::null::<*const libc::c_char>(),
+                std::ptr::null::<*const libc::c_char>(),
+            )
+        },
+        "execve",
+    )?;
+    assert_eperm(
+        unsafe {
+            libc::syscall(
+                libc::SYS_execveat,
+                -1i32,
+                std::ptr::null::<libc::c_char>(),
+                std::ptr::null::<*const libc::c_char>(),
+                std::ptr::null::<*const libc::c_char>(),
+                0i32,
+            )
+        },
+        "execveat",
+    )?;
+    assert_eperm(
+        unsafe { libc::syscall(NR_TRUNCATE, std::ptr::null::<libc::c_char>(), 0i64) },
+        "truncate",
+    )?;
+    assert_eperm(
+        unsafe {
+            libc::syscall(
+                libc::SYS_reboot,
+                KSU_PRCTL_MAGIC,
+                0xcafebabeu32,
+                0,
+                std::ptr::null_mut::<libc::c_int>(),
+            )
+        },
+        "reboot",
+    )?;
+    assert_eperm(
+        unsafe { libc::prctl(KSU_PRCTL_MAGIC as libc::c_int, KSU_CMD_GET_VERSION, 0, 0, 0) as _ },
+        "prctl(0xdeadbeef)",
+    )?;
+    // Verify benign prctl used by thread naming still succeeds.
+    let mut name = [0u8; 16];
+    ensure!(
+        unsafe { libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr(), 0, 0, 0) } == 0,
+        "seccomp-bpf unexpectedly blocked benign prctl"
+    );
+    Ok(())
+}
+
+pub fn check() -> Result<Environment> {
     ensure!(unsafe { libc::geteuid() } == 0, "requires root");
     ensure!(
         property("ro.build.version.sdk")?.parse::<u32>()? >= 30,
         "requires Android 11+"
     );
     ensure!(cfg!(target_arch = "aarch64"), "requires ARM64");
-    let info = info()?;
-    validate_info(&info)?;
-    // Probe in a disposable process: this flag must never taint the supervisor.
-    let status = Command::new(std::env::current_exe()?)
-        .arg("probe-ksu")
-        .status()?;
-    ensure!(
-        status.success(),
-        "kernel does not implement KSU_NO_NEW_PRIVS"
-    );
-    Ok(info)
+
+    let exe = std::env::current_exe()?;
+    if let Ok(ksu_info) = info() {
+        if validate_info(&ksu_info).is_ok() {
+            // Probe in a disposable process: this flag must never taint the supervisor.
+            let status = Command::new(&exe).arg("probe-ksu").status()?;
+            if status.success() {
+                return Ok(Environment {
+                    manager: RootManager::KernelSu,
+                    isolation: IsolationMode::KsuNoNewPrivs,
+                    root_context: current_context().unwrap_or_else(|| "u:r:ksu:s0".into()),
+                    kernelsu: Some(ksu_info),
+                    apatch_version: None,
+                });
+            }
+        }
+        let status = Command::new(&exe).arg("probe-seccomp").status()?;
+        ensure!(
+            status.success(),
+            "kernel does not support KSU_NO_NEW_PRIVS or seccomp-bpf isolation"
+        );
+        return Ok(Environment {
+            manager: RootManager::KernelSuLegacy,
+            isolation: IsolationMode::SeccompBpf,
+            root_context: current_context().unwrap_or_else(|| "u:r:ksu:s0".into()),
+            kernelsu: Some(ksu_info),
+            apatch_version: None,
+        });
+    }
+
+    if apatch_present() {
+        let status = Command::new(&exe).arg("probe-seccomp").status()?;
+        ensure!(
+            status.success(),
+            "kernel does not enforce seccomp-bpf worker isolation"
+        );
+        return Ok(Environment {
+            manager: RootManager::APatch,
+            isolation: IsolationMode::SeccompBpf,
+            root_context: current_context().unwrap_or_else(|| "u:r:magisk:s0".into()),
+            kernelsu: None,
+            apatch_version: apatch_version(),
+        });
+    }
+
+    if let Some(version) = legacy_ksu_version() {
+        let status = Command::new(&exe).arg("probe-seccomp").status()?;
+        ensure!(
+            status.success(),
+            "kernel does not enforce seccomp-bpf worker isolation"
+        );
+        return Ok(Environment {
+            manager: RootManager::KernelSuLegacy,
+            isolation: IsolationMode::SeccompBpf,
+            root_context: current_context().unwrap_or_else(|| "u:r:ksu:s0".into()),
+            kernelsu: Some(Info {
+                version,
+                ..Info::default()
+            }),
+            apatch_version: None,
+        });
+    }
+
+    if ksu_files_present() {
+        let status = Command::new(&exe).arg("probe-seccomp").status()?;
+        ensure!(
+            status.success(),
+            "kernel does not enforce seccomp-bpf worker isolation"
+        );
+        return Ok(Environment {
+            manager: RootManager::KernelSuLegacy,
+            isolation: IsolationMode::SeccompBpf,
+            root_context: current_context().unwrap_or_else(|| "u:r:ksu:s0".into()),
+            kernelsu: None,
+            apatch_version: None,
+        });
+    }
+
+    anyhow::bail!("supported root manager unavailable (requires KernelSU or APatch)")
 }
 
 pub fn context(name: &str) -> Result<()> {
     fs::write("/proc/thread-self/attr/current", name)?;
     Ok(())
 }
+
+fn find_su() -> &'static str {
+    for candidate in ["/system/bin/su", "/data/adb/ap/bin/su", "/system/xbin/su"] {
+        if Path::new(candidate).exists() {
+            return candidate;
+        }
+    }
+    "/system/bin/su"
+}
+
+fn try_ksu_no_new_privs() -> bool {
+    info().ok().filter(|i| validate_info(i).is_ok()).is_some() && prevent_escalation().is_ok()
+}
+
 /// Invoked only in a disposable local diagnostic process. It execs su after
 /// dropping to the normal shell service identity. Only the blocked diagnostic
-/// applies KSU_NO_NEW_PRIVS; normal shell services follow KernelSU authorization.
+/// applies escalation isolation; normal shell services follow root manager authorization.
 pub fn probe_shell_su(allow: bool) -> Result<()> {
     use std::os::unix::process::CommandExt;
     ensure!(unsafe { libc::geteuid() } == 0, "probe requires root");
-    if !allow {
-        prevent_escalation()?;
-    }
+    let use_seccomp = if !allow {
+        !try_ksu_no_new_privs()
+    } else {
+        false
+    };
     restrict_service(false, false)?;
-    let error = Command::new("/system/bin/su")
+    if use_seccomp {
+        install_seccomp_filter()?;
+    }
+    let error = Command::new(find_su())
         .args(["-c", "id -u"])
         .env_clear()
-        .env("PATH", "/system/bin:/system/xbin")
+        .env("PATH", "/system/bin:/system/xbin:/data/adb/ap/bin")
         .exec();
     Err(error.into())
 }
@@ -166,7 +530,9 @@ pub fn verify_su_isolation() -> Result<()> {
                     libc::kill(-(child.id() as i32), libc::SIGKILL);
                 }
                 let _ = child.wait();
-                anyhow::bail!("su probe timed out; pre-authorize shell in KernelSU before testing")
+                anyhow::bail!(
+                    "su probe timed out; pre-authorize shell in your root manager before testing"
+                )
             }
             std::thread::sleep(Duration::from_millis(20));
         };
@@ -177,21 +543,23 @@ pub fn verify_su_isolation() -> Result<()> {
     }
     ensure!(
         outcomes[0],
-        "baseline su did not obtain root; authorize shell in KernelSU and repeat"
+        "baseline su did not obtain root; authorize shell in your root manager and repeat"
     );
-    ensure!(!outcomes[1], "KSU_NO_NEW_PRIVS failed to block su");
+    ensure!(!outcomes[1], "worker isolation failed to block su");
     Ok(())
 }
 
 pub fn restrict_network(test: bool) -> Result<()> {
-    restrict_worker(test, "u:r:altdusb_net:s0", &[3003])
+    restrict_worker(test, "u:r:altdusb_net:s0", &[3003], AID_NOBODY)
 }
 
 pub(super) fn restrict_abstract_forward(test: bool) -> Result<()> {
-    restrict_worker(test, "u:r:altdusb_forward:s0", &[])
+    // Keep AID_SHELL so localabstract: peers checking SO_PEERCRED uid == 2000
+    // (such as WebView/Chrome DevTools) continue to work; seccomp-bpf blocks execve/su.
+    restrict_worker(test, "u:r:altdusb_forward:s0", &[], AID_SHELL)
 }
 
-fn restrict_worker(test: bool, domain: &str, groups: &[u32]) -> Result<()> {
+fn restrict_worker(test: bool, domain: &str, groups: &[u32], fallback_uid: u32) -> Result<()> {
     if test {
         ensure!(
             !cfg!(target_os = "android"),
@@ -199,8 +567,9 @@ fn restrict_worker(test: bool, domain: &str, groups: &[u32]) -> Result<()> {
         );
         return Ok(());
     }
-    prevent_escalation()?;
-    identity(2000, groups)?;
+    let has_ksu_nnp = try_ksu_no_new_privs();
+    let uid = if has_ksu_nnp { AID_SHELL } else { fallback_uid };
+    identity(uid, groups)?;
     context(domain)?;
     ensure!(
         unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0,
@@ -210,6 +579,9 @@ fn restrict_worker(test: bool, domain: &str, groups: &[u32]) -> Result<()> {
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0,
         "dump protection failed"
     );
+    if !has_ksu_nnp {
+        install_seccomp_filter()?;
+    }
     Ok(())
 }
 
@@ -222,12 +594,18 @@ pub fn restrict_service(root: bool, test: bool) -> Result<()> {
         return Ok(());
     }
     if root {
-        context("u:r:ksu:s0")?;
+        let target = match detect_manager() {
+            Some(RootManager::APatch) => {
+                current_context().unwrap_or_else(|| "u:r:magisk:s0".into())
+            }
+            _ => current_context().unwrap_or_else(|| "u:r:ksu:s0".into()),
+        };
+        context(&target)?;
         return Ok(());
     }
     // AOSP adbd supplemental groups, API 30 baseline.
     identity(
-        2000,
+        AID_SHELL,
         &[
             1004, 1007, 1011, 1015, 1028, 1078, 3001, 3002, 3003, 3006, 3009, 3011,
         ],
@@ -888,5 +1266,22 @@ mod tests {
             assert!(error.contains(&format!("UAPI {uapi_version};")));
             assert!(error.contains("requires >= 2"));
         }
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    fn seccomp_filter_blocks_exec_and_supercalls_in_child() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let code = if probe_seccomp().is_ok() { 0 } else { 1 };
+            unsafe { libc::_exit(code) };
+        }
+        let mut status: libc::c_int = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "seccomp probe child failed with status {status}"
+        );
     }
 }

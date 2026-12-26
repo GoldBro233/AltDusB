@@ -41,7 +41,13 @@ def flash(adb, archive, reboot):
 
     try:
         run(*adb, "push", archive, remote)
-        run(*su(f"/data/adb/ksud module install {remote}"))
+        run(
+            *su(
+                f"if [ -x /data/adb/ksud ]; then /data/adb/ksud module install {remote}; "
+                f"elif [ -x /data/adb/apd ]; then /data/adb/apd module install {remote}; "
+                f"else echo 'Neither ksud nor apd found' >&2; exit 1; fi"
+            )
+        )
     finally:
         # Delete only this invocation's temporary ZIP; preserve installer errors.
         subprocess.run(su(f"rm -f {remote}"), check=False)

@@ -1,6 +1,7 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 BUSYBOX=/data/adb/ksu/bin/busybox
+[ -x "$BUSYBOX" ] || BUSYBOX=/data/adb/ap/bin/busybox
 export ASH_STANDALONE=1
 
 # KernelSU has already replaced the module directory and loaded sepolicy.rule.

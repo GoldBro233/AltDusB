@@ -50,6 +50,7 @@ fn run() -> Result<()> {
         "service" => services::run(),
         "pty" => pty::run(),
         "probe-ksu" => ksu::prevent_escalation(),
+        "probe-seccomp" => ksu::probe_seccomp(),
         "probe-shell-su" => {
             ensure!(args.len() == 2, "probe mode required");
             ksu::probe_shell_su(args[1] == "allow")
@@ -57,14 +58,17 @@ fn run() -> Result<()> {
         "doctor" => {
             if args.get(1).map(String::as_str) == Some("--verify-su-isolation") {
                 ensure!(args.len() == 2, "unexpected doctor options");
-                ksu::check()?;
+                let env = ksu::check()?;
                 let result = ksu::verify_su_isolation();
                 println!(
                     "{}",
                     match &result {
                         Ok(()) => serde_json::json!({
                             "ok": true,
+                            "manager": env.manager,
+                            "isolation": env.isolation,
                             "shell_authorized": true,
+                            "isolation_blocks_su": true,
                             "ksu_no_new_privs_blocks_su": true,
                         }),
                         Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
@@ -75,12 +79,16 @@ fn run() -> Result<()> {
             ensure!(args.len() == 1, "unexpected doctor options");
             let result = ksu::check();
             match result {
-                Ok(info) => {
+                Ok(env) => {
                     println!(
                         "{}",
                         serde_json::json!({
                             "ok": true,
-                            "kernelsu": info,
+                            "manager": env.manager,
+                            "isolation": env.isolation,
+                            "root_context": env.root_context,
+                            "kernelsu": env.kernelsu,
+                            "apatch_version": env.apatch_version,
                             "android_min": 30,
                             "arch": "aarch64",
                         })

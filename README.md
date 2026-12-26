@@ -1,16 +1,19 @@
 # AltDusB
 
-AltDusB is a standalone ADB daemon for KernelSU with **USB rescue**, local-network TCP, guest-to-host `vsock`, and Unix domain socket support. TCP, vsock, and Unix connections use TLS 1.3.
+AltDusB is a standalone ADB daemon for **KernelSU** and **APatch** (including legacy Linux 5.4+ kernels) with **USB rescue**, local-network TCP, guest-to-host `vsock`, and Unix domain socket support. TCP, vsock, and Unix connections use TLS 1.3.
 
-Connect with the standard `adb` client and manage pairing, ports, interfaces, and permissions from the KernelSU WebUI. System `adbd` and its existing keys are left untouched.
+Connect with the standard `adb` client and manage pairing, ports, interfaces, and permissions from the KernelSU / APatch WebUI. System `adbd` and its existing keys are left untouched.
 
-AltDusB is based on [altdb](https://github.com/Dr-TSNG/altdb). **Nullptr** and **yujincheng08** are the module authors. KernelSU installs AltDusB under its own ID, `altdusb`. Disable the original module before switching and pair this installation separately. Settings and keys in `/data/adb/altdb` remain with the original module.
+AltDusB is based on [altdb](https://github.com/Dr-TSNG/altdb). **Nullptr** and **yujincheng08** are the module authors. This fork adds APatch and older kernel (Linux 5.4+) compatibility while preserving full KernelSU v3.2.5+ support.
 
 ## Highlights
 
 - **USB rescue** gives a previously paired computer offline shell and file access during boot or whenever a compatible USB connection is available. [Set up USB](#usb-rescue).
 - **TLS 1.3 for socket transports**: TCP connections use 6-digit SPAKE2 pairing and per-host key authorization with no plaintext fallback. `vsock` and `unix` authenticate verified host peers directly via TLS without pairing.
-- **Privilege separation**: Network parsing runs in an unprivileged `altdusb_net` worker (UID 2000, root escalation blocked via KernelSU), while each ADB service runs in its own isolated child process.
+- **Privilege separation**: Network parsing runs in an unprivileged `altdusb_net` worker:
+  - On **KernelSU v3.2.5+**: UID 2000 with kernel-enforced `KSU_NO_NEW_PRIVS` (`KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT`).
+  - On **APatch** and **legacy KernelSU / Linux 5.4+ kernels**: `altdusb_net` drops to UID 9999 (`nobody`, keeping `AID_INET` group 3003) with `PR_SET_NO_NEW_PRIVS`, zero capabilities, `u:r:altdusb_net:s0` SELinux confinement, and a **seccomp-bpf** filter blocking `execve`, `execveat`, `reboot`, `truncate` (KernelPatch supercall), `prctl(0xdeadbeef)`, `ptrace`, `mount`, and module loading; `altdusb_forward` runs under the same seccomp-bpf filter.
+  - Each ADB service runs in its own isolated child process.
 - **Everyday ADB support**: Interactive and non-interactive shell, `push`/`pull` file sync, app install/uninstall, `logcat`, `reboot`, and `forward`/`reverse` port forwarding.
 - **Flexible networking**: Auto-binds active Wi-Fi IPv4 interfaces with mDNS discovery by default, or bind specific interfaces (Ethernet, VPN, cellular) with per-interface socket binding and ingress filtering. `vsock` and `unix` operate independently of network interfaces and IP addresses.
 - **Clean lifecycle**: Starts early during `post-fs-data`, yields automatically whenever system debugging is enabled, supports KernelSU hot install, and preserves active sessions across framework-only soft restarts.
@@ -19,7 +22,7 @@ AltDusB is based on [altdb](https://github.com/Dr-TSNG/altdb). **Nullptr** and *
 ## Requirements
 
 - **Android 11+** (API 30+) on **ARM64** (`arm64-v8a`)
-- **KernelSU v3.2.5** (`32525`) or later
+- **KernelSU** (v3.2.5+ with `KSU_NO_NEW_PRIVS`, or older KernelSU with kernel seccomp-bpf) **or APatch** (including Linux 5.4+ kernels with seccomp-bpf)
 - A computer with standard **`adb`** installed:
   - **USB** requires a data cable, a compatible USB gadget configuration, and a computer paired over TCP.
   - **TCP**: reachable IPv4 network
